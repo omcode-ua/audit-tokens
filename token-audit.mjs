@@ -28,6 +28,26 @@ const HEAVY_PATHS_TO_IGNORE = [
   'pnpm-lock.yaml',
 ];
 
+const LOCKFILE_NAMES = new Set(['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml']);
+
+const SERENA_IGNORE_PATTERNS = [
+  '**/.medusa/**',
+  '**/dist/**',
+  '**/build/**',
+  '**/.next/**',
+  '**/coverage/**',
+  '**/node_modules/**',
+];
+
+const OPTIONAL_LANG_SERVERS = [
+  { id: 'vue', extensions: ['.vue'] },
+  { id: 'astro', extensions: ['.astro'] },
+  { id: 'svelte', extensions: ['.svelte'] },
+];
+
+const AGENTS_BYTE_BUDGET = 2500;
+const TOKEN_AUDIT_MARKER = '<!-- token-audit:rules -->';
+
 const NO_COLOR =
   Boolean(process.env.NO_COLOR) ||
   process.argv.includes('--no-color') ||
@@ -261,7 +281,253 @@ function extractTomlSection(cleanToml, serverName) {
   };
 }
 
-function auditCodexConfig() {
+function isMedusaProject(projectRoot) {
+  const files = [path.join(projectRoot, 'package.json')];
+  let entries = [];
+  try {
+    entries = fs.readdirSync(projectRoot, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || IGNORED_DIRS.has(entry.name)) continue;
+    files.push(path.join(projectRoot, entry.name, 'package.json'));
+  }
+  return files.some((file) => {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const deps = Object.assign(
+        {},
+        pkg.dependencies,
+        pkg.devDependencies,
+        pkg.peerDependencies,
+      );
+      return Object.keys(deps).some((name) => name.startsWith('@medusajs/'));
+    } catch {
+      return false;
+    }
+  });
+}
+
+function sectionIsEnabled(section) {
+  if (!section.exists) return false;
+  return !/enabled\s*=\s*false/.test(section.body);
+}
+
+function findNestedDocsInstructions(projectRoot) {
+  const hits = [];
+
+  function walk(dir, depth) {
+    if (depth > 3 || hits.length > 5) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRS.has(entry.name)) continue;
+        walk(fullPath, depth + 1);
+        continue;
+      }
+      if (entry.name !== 'AGENTS.md' || dir === projectRoot) continue;
+      try {
+        const text = fs.readFileSync(fullPath, 'utf8');
+        if (text.includes('node_modules/next/dist/docs')) {
+          hits.push(path.relative(projectRoot, fullPath).split(path.sep).join('/'));
+        }
+      } catch {
+        // Unreadable nested instructions are skipped.
+      }
+    }
+  }
+
+  walk(projectRoot, 0);
+  return hits;
+}
+
+function projectHasExtension(projectRoot, extensions) {
+  const wanted = new Set(extensions);
+  let found = false;
+
+  function walk(dir, depth) {
+    if (found || depth > 6) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (found) return;
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRS.has(entry.name)) continue;
+        walk(path.join(dir, entry.name), depth + 1);
+        continue;
+      }
+      if (wanted.has(path.extname(entry.name))) found = true;
+    }
+  }
+
+  walk(projectRoot, 0);
+  return found;
+}
+
+function extractYamlList(text, key) {
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((line) => new RegExp(`^${key}:`).test(line));
+  if (start === -1) return { found: false, empty: true, items: [] };
+
+  const inline = lines[start].slice(lines[start].indexOf(':') + 1).trim();
+  if (inline === '[]') return { found: true, empty: true, items: [] };
+  if (inline.startsWith('[')) {
+    const items = inline
+      .replace(/^\[|\]$/g, '')
+      .split(',')
+      .map((item) => item.trim().replace(/^['"]|['"]$/g, ''))
+      .filter(Boolean);
+    return { found: true, empty: items.length === 0, items };
+  }
+
+  const items = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\S/.test(line)) break;
+    const match = line.match(/^\s+-\s+(.+?)\s*$/);
+    if (match) items.push(match[1].replace(/^['"]|['"]$/g, ''));
+  }
+  return { found: true, empty: items.length === 0, items };
+}
+
+function auditSerenaProjectYml(projectRoot, serenaExists) {
+  const ymlPath = path.join(projectRoot, '.serena', 'project.yml');
+  if (!serenaExists || !fs.existsSync(ymlPath)) {
+    return {
+      ok: false,
+      path: ymlPath,
+      status: 'FAIL',
+      score: 0,
+      maxScore: 5,
+      detail: serenaExists
+        ? 'Індекс є, але немає .serena/project.yml'
+        : 'Немає .serena/project.yml',
+      unusedServers: [],
+      missingIgnores: SERENA_IGNORE_PATTERNS,
+    };
+  }
+
+  let text = '';
+  try {
+    text = fs.readFileSync(ymlPath, 'utf8');
+  } catch (err) {
+    return {
+      ok: false,
+      path: ymlPath,
+      status: 'WARN',
+      score: 1,
+      maxScore: 5,
+      detail: `project.yml недоступний (${err.code || err.message})`,
+      unusedServers: [],
+      missingIgnores: SERENA_IGNORE_PATTERNS,
+    };
+  }
+
+  const ignored = extractYamlList(text, 'ignored_paths');
+  const missingIgnores = SERENA_IGNORE_PATTERNS.filter(
+    (pattern) => !ignored.items.some((item) => item.includes(pattern.replace(/\*/g, '')) || item === pattern),
+  );
+  const servers = extractYamlList(text, 'language_servers');
+  const unusedServers = OPTIONAL_LANG_SERVERS.filter(
+    (server) =>
+      servers.items.includes(server.id) && !projectHasExtension(projectRoot, server.extensions),
+  ).map((server) => server.id);
+
+  const problems = [];
+  if (missingIgnores.length > 0) problems.push('ignored_paths без .medusa/dist/.next');
+  if (unusedServers.length > 0) problems.push(`зайві language servers: ${unusedServers.join(', ')}`);
+
+  if (problems.length === 0) {
+    return {
+      ok: true,
+      path: ymlPath,
+      status: 'OK',
+      score: 5,
+      maxScore: 5,
+      detail: 'Ігнор важких тек і лише потрібні language servers',
+      unusedServers,
+      missingIgnores,
+    };
+  }
+
+  return {
+    ok: false,
+    path: ymlPath,
+    status: 'WARN',
+    score: problems.length === 1 ? 2 : 0,
+    maxScore: 5,
+    detail: problems.join('; '),
+    unusedServers,
+    missingIgnores,
+  };
+}
+
+function auditAgentsHygiene(projectRoot, agentsContent, agentsExists) {
+  if (!agentsExists) {
+    return {
+      status: 'FAIL',
+      score: 0,
+      maxScore: 6,
+      detail: 'AGENTS.md відсутній',
+      bloated: false,
+      forcedDocs: false,
+      nestedDocsRisk: false,
+    };
+  }
+
+  const beforeMarker = agentsContent.split(TOKEN_AUDIT_MARKER)[0].trim();
+  const bloated =
+    (agentsContent.includes(TOKEN_AUDIT_MARKER) && beforeMarker.length > 80) ||
+    agentsContent.length > AGENTS_BYTE_BUDGET;
+  const forcedDocs =
+    /always\s+query\s+[`']?context7/i.test(agentsContent) ||
+    /завжди\s+(запитуйте|викликайте|питайте|використовуйте)\s+[`']?context7/i.test(agentsContent);
+  const nested = findNestedDocsInstructions(projectRoot);
+  const nestedGuarded =
+    /node_modules\/next\/dist\/docs/i.test(agentsContent) &&
+    /(не читайте|do not read|never read)/i.test(agentsContent);
+  const nestedDocsRisk = nested.length > 0 && !nestedGuarded;
+
+  const problems = [];
+  if (bloated) problems.push('AGENTS.md роздутий і потрапляє в кожен хід');
+  if (forcedDocs) problems.push('Context7 вимагається перед кожною правкою');
+  if (nestedDocsRisk) problems.push(`${nested[0]} просить читати node_modules/next/dist/docs`);
+
+  if (problems.length === 0) {
+    return {
+      status: 'OK',
+      score: 6,
+      maxScore: 6,
+      detail: 'Короткі правила, docs MCP лише за потреби',
+      bloated,
+      forcedDocs,
+      nestedDocsRisk,
+    };
+  }
+
+  return {
+    status: 'WARN',
+    score: problems.length >= 2 ? 1 : 3,
+    maxScore: 6,
+    detail: problems.join('; '),
+    bloated,
+    forcedDocs,
+    nestedDocsRisk,
+  };
+}
+
+function auditCodexConfig(projectRoot) {
   const codexDir = path.join(os.homedir(), '.codex');
   const configPath = path.join(codexDir, 'config.toml');
 
@@ -291,11 +557,11 @@ function auditCodexConfig() {
   let context7Detail = 'Не налаштовано [mcp_servers.context7]';
   if (context7Section.exists && context7InSection) {
     context7Status = 'OK';
-    context7Score = 10;
+    context7Score = 8;
     context7Detail = 'Підключено (@upstash/context7-mcp)';
   } else if (context7Section.exists || hasContext7Pkg) {
     context7Status = 'WARN';
-    context7Score = 5;
+    context7Score = 4;
     context7Detail = context7Section.exists
       ? 'Секція є, але відсутній @upstash/context7-mcp'
       : 'Пакет згадано, але немає секції [mcp_servers.context7]';
@@ -310,14 +576,36 @@ function auditCodexConfig() {
   let serenaDetail = 'Не налаштовано [mcp_servers.serena]';
   if (serenaSection.exists && serenaInSection) {
     serenaStatus = 'OK';
-    serenaScore = 10;
+    serenaScore = 8;
     serenaDetail = 'Підключено (oraios/serena)';
   } else if (serenaSection.exists || hasSerenaRepo) {
     serenaStatus = 'WARN';
-    serenaScore = 5;
+    serenaScore = 4;
     serenaDetail = serenaSection.exists
       ? 'Секція є, але відсутній oraios/serena'
       : 'Репозиторій згадано, але немає секції [mcp_servers.serena]';
+  }
+
+  const medusaProject = isMedusaProject(projectRoot);
+  const medusaSection = extractTomlSection(cleanContent, 'medusa');
+  const medusaEnabled = sectionIsEnabled(medusaSection);
+  let medusaStatus = 'OK';
+  let medusaScore = 4;
+  let medusaDetail = 'Проєкт без @medusajs — окремий MCP не потрібен';
+  if (medusaProject) {
+    if (medusaSection.exists && medusaEnabled) {
+      medusaStatus = 'OK';
+      medusaScore = 4;
+      medusaDetail = 'Увімкнено (docs.medusajs.com/mcp)';
+    } else if (medusaSection.exists) {
+      medusaStatus = 'WARN';
+      medusaScore = 1;
+      medusaDetail = 'Секція [mcp_servers.medusa] є, але enabled = false';
+    } else {
+      medusaStatus = 'FAIL';
+      medusaScore = 0;
+      medusaDetail = 'Немає [mcp_servers.medusa] для документації Medusa v2';
+    }
   }
 
   const fileStatus = exists ? (readable ? 'OK' : 'WARN') : 'FAIL';
@@ -332,12 +620,14 @@ function auditCodexConfig() {
     id: 'codex_config',
     title: '1. Глобальний конфіг Codex (~/.codex/config.toml)',
     maxScore: 25,
-    score: fileScore + context7Score + serenaScore,
+    score: fileScore + context7Score + serenaScore + medusaScore,
     configPath,
     codexDir,
     exists,
     readable,
     readError,
+    medusaProject,
+    medusaConfigured: !medusaProject || (medusaSection.exists && medusaEnabled),
     context7Configured: context7Status === 'OK',
     serenaConfigured: serenaStatus === 'OK',
     checks: [
@@ -354,7 +644,7 @@ function auditCodexConfig() {
         label: 'MCP context7',
         status: context7Status,
         score: context7Score,
-        maxScore: 10,
+        maxScore: 8,
         detail: context7Detail,
       },
       {
@@ -362,8 +652,16 @@ function auditCodexConfig() {
         label: 'MCP serena',
         status: serenaStatus,
         score: serenaScore,
-        maxScore: 10,
+        maxScore: 8,
         detail: serenaDetail,
+      },
+      {
+        key: 'mcp_medusa',
+        label: 'MCP medusa',
+        status: medusaStatus,
+        score: medusaScore,
+        maxScore: 4,
+        detail: medusaDetail,
       },
     ],
   };
@@ -454,12 +752,12 @@ function auditProjectRules(projectRoot) {
 
     if (stackOk && heavyOk) {
       stackRulesStatus = 'OK';
-      stackRulesScore = 10;
+      stackRulesScore = 8;
       stackRulesDetail =
         'Medusa v2 (Workflows/Modules) та ігнор важких папок/lock-файлів налаштовані';
     } else if (stackOk || heavyOk || hasWorkflowsAndModules || missingHeavyRules.length <= 4) {
       stackRulesStatus = 'WARN';
-      stackRulesScore = (stackOk ? 5 : hasWorkflowsAndModules ? 2 : 0) + (heavyOk ? 5 : 2);
+      stackRulesScore = (stackOk ? 4 : hasWorkflowsAndModules ? 2 : 0) + (heavyOk ? 4 : 2);
       const gaps = [];
       if (!stackOk) gaps.push('Medusa v2 Workflows/Modules');
       if (!heavyOk) gaps.push(`ігнор (${missingHeavyRules.slice(0, 3).join(', ')})`);
@@ -483,8 +781,10 @@ function auditProjectRules(projectRoot) {
     serenaExists = false;
   }
 
-  const agentsFileScore = agentsExists ? 10 : 0;
-  const serenaScore = serenaExists ? (serenaHasFiles ? 10 : 5) : 0;
+  const agentsFileScore = agentsExists ? 6 : 0;
+  const hygiene = auditAgentsHygiene(projectRoot, agentsContent, agentsExists);
+  const serenaConfig = auditSerenaProjectYml(projectRoot, serenaExists);
+  const serenaScore = serenaExists ? (serenaHasFiles ? 5 : 2) : 0;
   const serenaStatus = serenaExists ? (serenaHasFiles ? 'OK' : 'WARN') : 'FAIL';
 
   let ignoreExtras = [];
@@ -508,10 +808,12 @@ function auditProjectRules(projectRoot) {
     id: 'project_rules',
     title: '3. Локальні правила проєкту (AGENTS.md та індекс)',
     maxScore: 30,
-    score: agentsFileScore + stackRulesScore + serenaScore,
+    score: agentsFileScore + stackRulesScore + hygiene.score + serenaScore + serenaConfig.score,
     agentsPath,
     agentsExists,
     agentsContent,
+    hygiene,
+    serenaConfig,
     hasStackAndIgnoreRules: stackRulesStatus === 'OK',
     hasMedusaV2: hasMedusaV2 && hasWorkflowsAndModules && hasV1Warning,
     missingHeavyRules,
@@ -525,7 +827,7 @@ function auditProjectRules(projectRoot) {
         label: 'Файл AGENTS.md',
         status: agentsExists ? 'OK' : 'FAIL',
         score: agentsFileScore,
-        maxScore: 10,
+        maxScore: 6,
         detail: agentsExists
           ? `Знайдено (${ignoreExtras.length ? `ignore: ${ignoreExtras.join(', ')}` : 'корінь проєкту'})`
           : 'Відсутній у корені проєкту',
@@ -535,20 +837,36 @@ function auditProjectRules(projectRoot) {
         label: 'Правила стеку й ігнору',
         status: stackRulesStatus,
         score: stackRulesScore,
-        maxScore: 10,
+        maxScore: 8,
         detail: stackRulesDetail,
+      },
+      {
+        key: 'agents_hygiene',
+        label: 'Стислість інструкцій',
+        status: hygiene.status,
+        score: hygiene.score,
+        maxScore: hygiene.maxScore,
+        detail: hygiene.detail,
       },
       {
         key: 'serena_index',
         label: 'Індекс .serena',
         status: serenaStatus,
         score: serenaScore,
-        maxScore: 10,
+        maxScore: 5,
         detail: serenaExists
           ? serenaHasFiles
             ? 'Індекс .serena створено'
             : 'Папка .serena порожня (потрібна індексація)'
           : 'Індекс .serena не знайдено у корені',
+      },
+      {
+        key: 'serena_config',
+        label: 'Конфіг .serena',
+        status: serenaConfig.status,
+        score: serenaConfig.score,
+        maxScore: serenaConfig.maxScore,
+        detail: serenaConfig.detail,
       },
     ],
   };
@@ -611,19 +929,31 @@ function scanToxicFiles(projectRoot, agentsContent) {
   const totalToxicBytes = toxicFiles.reduce((acc, f) => acc + f.sizeBytes, 0);
   const totalToxicTokens = toxicFiles.reduce((acc, f) => acc + f.estimatedTokens, 0);
   const unexcluded = toxicFiles.filter((f) => !f.excludedInAgents);
+  const dumps = toxicFiles.filter((file) => !LOCKFILE_NAMES.has(path.basename(file.path)));
+  const locks = toxicFiles.filter((file) => LOCKFILE_NAMES.has(path.basename(file.path)));
+  const unexcludedDumps = dumps.filter((file) => !file.excludedInAgents);
+  const unexcludedLocks = locks.filter((file) => !file.excludedInAgents);
 
   let status = 'OK';
   let score = 20;
   let detail = `Проскановано ${scannedFilesCount} файлів — токсичних (>250 KB) не знайдено`;
 
-  if (toxicFiles.length > 0 && unexcluded.length === 0) {
-    status = 'WARN';
-    score = 10;
-    detail = `Знайдено ${toxicFiles.length} файл(ів) >250 KB (~${formatNumber(totalToxicTokens)} токенів), але згадані в AGENTS.md`;
-  } else if (unexcluded.length > 0) {
+  if (unexcludedDumps.length > 0) {
     status = 'FAIL';
     score = 0;
-    detail = `Знайдено ${toxicFiles.length} файл(ів) >250 KB (~${formatNumber(totalToxicTokens)} токенів за 1 читання)`;
+    detail = `Незахищені файли >250 KB: ${unexcludedDumps.length} (~${formatNumber(unexcludedDumps.reduce((sum, file) => sum + file.estimatedTokens, 0))} токенів)`;
+  } else if (unexcludedLocks.length > 0) {
+    status = 'WARN';
+    score = 10;
+    detail = `Lock-файли >250 KB не згадані в AGENTS.md: ${unexcludedLocks.length}`;
+  } else if (dumps.length > 0) {
+    status = 'WARN';
+    score = 12;
+    detail = `Великі файли згадані в AGENTS.md, але лишаються в дереві (~${formatNumber(dumps.reduce((sum, file) => sum + file.estimatedTokens, 0))} токенів)`;
+  } else if (locks.length > 0) {
+    status = 'OK';
+    score = 20;
+    detail = `Lock-файли >250 KB (${locks.length}) заборонені в AGENTS.md і лишаються в git`;
   }
 
   return {
@@ -634,6 +964,8 @@ function scanToxicFiles(projectRoot, agentsContent) {
     scannedFilesCount,
     toxicFiles,
     unexcludedCount: unexcluded.length,
+    unexcludedDumps,
+    unexcludedLocks,
     totalToxicBytes,
     totalToxicTokens,
     checks: [
@@ -706,23 +1038,34 @@ function buildRecommendations(audit) {
     });
   }
 
-  if (!codex.exists || !codex.context7Configured || !codex.serenaConfigured) {
+  if (!codex.exists || !codex.context7Configured || !codex.serenaConfigured || !codex.medusaConfigured) {
     recs.push({
       id: 'fix_codex_config',
-      title: 'Підключити MCP-сервери context7 та serena у ~/.codex/config.toml',
-      command:
-        'Автовиправлення: node token-audit.mjs --fix (або codex mcp add context7 / serena)',
-      savings: '~45–65% зниження витрат контексту на навігацію та API-довідку',
+      title: codex.medusaProject && !codex.medusaConfigured
+        ? 'Увімкнути Medusa docs MCP і перевірити context7 / serena у ~/.codex/config.toml'
+        : 'Підключити MCP-сервери context7 та serena у ~/.codex/config.toml',
+      command: 'Автовиправлення: node token-audit.mjs --fix',
+      savings: 'менше вгаданих API Medusa v2 без окремого читання node_modules',
       autoFixable: true,
     });
   }
 
-  if (!rules.agentsExists || !rules.hasStackAndIgnoreRules) {
+  if (!rules.agentsExists || !rules.hasStackAndIgnoreRules || rules.hygiene.status !== 'OK') {
     recs.push({
       id: 'fix_agents_md',
       title: 'Створити / оновити AGENTS.md під стек Medusa v2 / React / Node.js',
       command: 'Автовиправлення: node token-audit.mjs --fix',
       savings: '~20–35% менше повторних промптів і захист від читання lock/build',
+      autoFixable: true,
+    });
+  }
+
+  if (rules.serenaIndexed && !rules.serenaConfig.ok) {
+    recs.push({
+      id: 'fix_serena_config',
+      title: 'Звузити .serena/project.yml: ігнор .medusa/dist/.next і зайві language servers',
+      command: 'Автовиправлення: node token-audit.mjs --fix',
+      savings: 'менша схема інструментів Serena і швидший індекс монорепо',
       autoFixable: true,
     });
   }
@@ -740,18 +1083,27 @@ function buildRecommendations(audit) {
     });
   }
 
-  if (toxic.toxicFiles.length > 0) {
-    const sample = toxic.toxicFiles
+  const exposed = [...toxic.unexcludedDumps, ...toxic.unexcludedLocks];
+  if (exposed.length > 0) {
+    const sample = exposed
       .slice(0, 3)
-      .map((f) => f.path)
+      .map((file) => file.path)
       .join(', ');
     recs.push({
       id: 'handle_toxic_files',
-      title: `Ізолювати важкі файли (${toxic.toxicFiles.length} шт.): ${sample}`,
-      command:
-        'Додати у AGENTS.md / .gitignore або розбити дампи; --fix додасть їх у AGENTS.md',
-      savings: `~${formatNumber(toxic.totalToxicTokens)} токенів збережено за кожне уникнене читання`,
-      autoFixable: toxic.unexcludedCount > 0,
+      title: `Заборонити читання великих файлів (${exposed.length} шт.): ${sample}`,
+      command: 'Автовиправлення: node token-audit.mjs --fix додасть їх у короткий AGENTS.md',
+      savings: `~${formatNumber(exposed.reduce((sum, file) => sum + file.estimatedTokens, 0))} токенів за кожне уникнене читання`,
+      autoFixable: true,
+    });
+  } else if (toxic.toxicFiles.some((file) => !LOCKFILE_NAMES.has(path.basename(file.path)))) {
+    const dumps = toxic.toxicFiles.filter((file) => !LOCKFILE_NAMES.has(path.basename(file.path)));
+    recs.push({
+      id: 'review_guarded_dumps',
+      title: `Великі файли вже в AGENTS.md (${dumps.length} шт.), але їх краще не тримати в дереві`,
+      command: 'Залишити заборону в AGENTS.md. Lock-файли не видаляти',
+      savings: `~${formatNumber(dumps.reduce((sum, file) => sum + file.estimatedTokens, 0))} токенів, якщо агент все ж відкриє файл`,
+      autoFixable: false,
     });
   }
 
@@ -759,7 +1111,7 @@ function buildRecommendations(audit) {
 }
 
 function runAudit(projectRoot) {
-  const codex = auditCodexConfig();
+  const codex = auditCodexConfig(projectRoot);
   const tools = auditSystemTools();
   const rules = auditProjectRules(projectRoot);
   const toxic = scanToxicFiles(projectRoot, rules.agentsContent);
@@ -994,14 +1346,55 @@ function replaceOrAppendTomlSection(content, serverName, newBlock) {
   return `${merged}\n`;
 }
 
-function fixCodexConfig(audit) {
-  const { configPath, codexDir, exists, context7Configured, serenaConfigured } =
-    audit.blocks.codex;
+function buildMedusaTomlBlock() {
+  return ['[mcp_servers.medusa]', 'url = "https://docs.medusajs.com/mcp"', 'enabled = true'].join(
+    '\n',
+  );
+}
 
-  if (exists && context7Configured && serenaConfigured) {
+function enableTomlSection(content, serverName) {
+  const lines = content.split(/\r?\n/);
+  const headerRegex = new RegExp(
+    `^\\s*\\[\\s*mcp_servers\\.(?:"${serverName}"|'${serverName}'|${serverName})\\s*\\]\\s*$`,
+  );
+  const anyTableRegex = /^\s*\[[^\]]+\]\s*$/;
+  const startIdx = lines.findIndex((line) => headerRegex.test(line));
+  if (startIdx === -1) return content;
+
+  let endIdx = lines.length;
+  let enabledIdx = -1;
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    if (anyTableRegex.test(lines[i])) {
+      endIdx = i;
+      break;
+    }
+    if (/^\s*enabled\s*=/.test(lines[i])) enabledIdx = i;
+  }
+
+  if (enabledIdx !== -1) {
+    lines[enabledIdx] = lines[enabledIdx].replace(/enabled\s*=\s*false/, 'enabled = true');
+    return `${lines.join('\n').trimEnd()}\n`;
+  }
+
+  lines.splice(endIdx, 0, 'enabled = true');
+  return `${lines.join('\n').trimEnd()}\n`;
+}
+
+function fixCodexConfig(audit) {
+  const {
+    configPath,
+    codexDir,
+    exists,
+    context7Configured,
+    serenaConfigured,
+    medusaProject,
+    medusaConfigured,
+  } = audit.blocks.codex;
+
+  if (exists && context7Configured && serenaConfigured && medusaConfigured) {
     return {
       changed: false,
-      message: '~/.codex/config.toml вже містить context7 та serena.',
+      message: '~/.codex/config.toml вже містить потрібні MCP-сервери.',
     };
   }
 
@@ -1010,23 +1403,21 @@ function fixCodexConfig(audit) {
     let content = '';
     if (exists) {
       content = fs.readFileSync(configPath, 'utf8');
-      const backupPath = `${configPath}.bak`;
-      fs.copyFileSync(configPath, backupPath);
+      fs.copyFileSync(configPath, `${configPath}.bak`);
     }
 
     if (!context7Configured) {
-      content = replaceOrAppendTomlSection(
-        content,
-        'context7',
-        buildContext7TomlBlock(),
-      );
+      content = replaceOrAppendTomlSection(content, 'context7', buildContext7TomlBlock());
     }
     if (!serenaConfigured) {
-      content = replaceOrAppendTomlSection(
-        content,
-        'serena',
-        buildSerenaTomlBlock(),
-      );
+      content = replaceOrAppendTomlSection(content, 'serena', buildSerenaTomlBlock());
+    }
+    if (medusaProject && !medusaConfigured) {
+      if (extractTomlSection(stripTomlComments(content), 'medusa').exists) {
+        content = enableTomlSection(content, 'medusa');
+      } else {
+        content = replaceOrAppendTomlSection(content, 'medusa', buildMedusaTomlBlock());
+      }
     }
 
     fs.writeFileSync(configPath, content, 'utf8');
@@ -1034,7 +1425,7 @@ function fixCodexConfig(audit) {
       changed: true,
       message: exists
         ? `Оновлено ${configPath} (створено бекап ${configPath}.bak).`
-        : `Створено ${configPath} із context7 та serena.`,
+        : `Створено ${configPath} із MCP-серверами.`,
     };
   } catch (err) {
     return {
@@ -1045,83 +1436,99 @@ function fixCodexConfig(audit) {
   }
 }
 
-function buildAgentsMdContent(toxicFiles) {
-  const toxicSection =
-    toxicFiles.length > 0
-      ? toxicFiles.map((f) => `- \`${f.path}\` (${f.sizeFormatted}, ~${formatNumber(f.estimatedTokens)} токенів)`).join('\n')
-      : '- Великі згенеровані дампи, SQL, бандли або JSON > 250 KB (не читайте повністю — використовуйте `rg`/`head`).';
+function buildAgentsMdContent(projectRoot, toxicFiles) {
+  const rtkLine = fs.existsSync(path.join(projectRoot, 'RTK.md')) ? '@RTK.md\n\n' : '';
+  const extraPaths = toxicFiles
+    .filter((file) => !LOCKFILE_NAMES.has(path.basename(file.path)))
+    .map((file) => file.path);
+  const extraLine =
+    extraPaths.length > 0
+      ? `\nТакож не читайте цілком: ${extraPaths.map((item) => `\`${item}\``).join(', ')}.`
+      : '';
 
-  return `# AGENTS.md — Правила економії токенів та архітектури
-
-## 1. Заборона читання важких директорій і файлів (Token Guardrails)
-НЕ читайте повністю та не включайте у контекст ці директорії й lock-файли:
-- \`node_modules/\`
-- \`.medusa/\`
-- \`dist/\`
-- \`build/\`
-- \`.next/\`
-- \`.serena/\`
-- \`coverage/\`
-- \`package-lock.json\`
-- \`yarn.lock\`
-- \`pnpm-lock.yaml\`
-
-### Виявлені важкі файли (> 250 KB)
-${toxicSection}
-
-## 2. Інструменти замість повного читання файлів
-- Для навігації по TypeScript/JavaScript символах спочатку використовуйте MCP **Serena** (\`find_symbol\`, \`get_symbols_overview\`), а не читання файлів цілком.
-- Для актуальної документації Medusa v2, React та Node.js використовуйте MCP **Context7** замість вгадування API.
-- Під час запуску тестів або git-команд надавайте перевагу стислому виводу (або \`rtk\`, якщо встановлено).
-
-## 3. Стек проєкту: Node.js / TypeScript / Medusa v2 / React
-- **Medusa v2 (замість v1)**:
-  - Використовуйте **Medusa v2 Workflows** (\`createWorkflow\`, \`createStep\`, компенсації) та **Medusa v2 Modules** (\`MedusaService\`, \`Module\`, \`defineLink\`), а НЕ застарілі патерни Medusa v1 (legacy Services, Loaders, TypeORM Repositories).
-  - API-маршрути розташовуйте у \`src/api/\` з типізованими \`MedusaRequest\` / \`MedusaResponse\` та middleware-валідацією через Zod.
-  - Події обробляйте через асинхронні Subscribers у \`src/subscribers/\` і запускайте бізнес-логіку через Workflows.
-- **TypeScript & React**:
-  - Дотримуйтеся strict TypeScript без \`any\`; типізуйте DTO, відповіді API та пропси компонентів.
-  - Розділяйте серверну та клієнтську логіку, уникайте зайвих ре-рендерів і дублювання стану.
+  return `${rtkLine}## Правила контексту
+1. Medusa v2 (замість v1): Workflows (\`createWorkflow\`, \`createStep\`) і Modules (\`MedusaService\`, \`defineLink\`). Не використовуйте Medusa v1: legacy services, loaders, TypeORM repositories.
+2. Символи TypeScript шукайте через Serena (\`find_symbol\`, \`get_symbols_overview\`) перш ніж читати файл цілком.
+3. Medusa docs MCP викликайте, коли синтаксис Medusa v2 неочевидний. Context7 — для React і Next.js, лише якщо сигнатура невідома. Не викликайте docs MCP перед кожною правкою.
+4. Не читайте цілком: \`node_modules/\`, \`.medusa/\`, \`dist/\`, \`build/\`, \`.next/\`, \`.serena/\`, \`coverage/\`, \`package-lock.json\`, \`yarn.lock\`, \`pnpm-lock.yaml\`.${extraLine}
+5. Якщо вкладений \`AGENTS.md\` просить читати \`node_modules/next/dist/docs/\`, не читайте це дерево. Відкрийте одну сторінку документації або MCP.
+6. Тести й \`tsc --noEmit\` показуйте лише з помилками. Відповіді стислі, без повтору незміненого коду.
 `;
 }
 
 function fixAgentsMd(audit) {
-  const { agentsPath, agentsExists, agentsContent, hasStackAndIgnoreRules } =
-    audit.blocks.rules;
-  const { toxicFiles, unexcludedCount } = audit.blocks.toxic;
+  const { agentsPath, agentsExists, hasStackAndIgnoreRules, hygiene } = audit.blocks.rules;
+  const { unexcludedCount } = audit.blocks.toxic;
+  const healthy = agentsExists && hasStackAndIgnoreRules && hygiene.status === 'OK' && unexcludedCount === 0;
 
-  if (agentsExists && hasStackAndIgnoreRules && unexcludedCount === 0) {
+  if (healthy) {
     return {
       changed: false,
-      message: 'AGENTS.md уже містить оптимальні правила стеку та ігнорування.',
+      message: 'AGENTS.md уже короткий і містить правила стеку та ігнорування.',
     };
   }
 
   try {
-    const generated = buildAgentsMdContent(toxicFiles);
-
-    if (!agentsExists) {
-      fs.writeFileSync(agentsPath, generated, 'utf8');
-      return {
-        changed: true,
-        message: `Створено ${agentsPath}.`,
-      };
-    }
-
-    fs.copyFileSync(agentsPath, `${agentsPath}.bak`);
-    const marker = '<!-- token-audit:rules -->';
-    const cleanExisting = agentsContent.split(marker)[0].trimEnd();
-    const updated = `${cleanExisting}\n\n${marker}\n${generated}`;
-    fs.writeFileSync(agentsPath, updated, 'utf8');
+    if (agentsExists) fs.copyFileSync(agentsPath, `${agentsPath}.bak`);
+    const generated = buildAgentsMdContent(audit.projectRoot, audit.blocks.toxic.toxicFiles);
+    fs.writeFileSync(agentsPath, generated, 'utf8');
     return {
       changed: true,
-      message: `Доповнено ${agentsPath} (створено бекап AGENTS.md.bak).`,
+      message: agentsExists
+        ? `Замінено ${agentsPath} на короткий варіант (бекап AGENTS.md.bak).`
+        : `Створено ${agentsPath}.`,
     };
   } catch (err) {
     return {
       changed: false,
       error: true,
       message: `Не вдалося оновити ${agentsPath}: ${err.message}`,
+    };
+  }
+}
+
+function fixSerenaProjectYml(audit) {
+  const config = audit.blocks.rules.serenaConfig;
+  if (!config || config.ok) {
+    return {
+      changed: false,
+      message: '.serena/project.yml уже обмежує індекс.',
+    };
+  }
+  if (!fs.existsSync(config.path)) {
+    return {
+      changed: false,
+      skipped: true,
+      message: 'Пропущено .serena/project.yml: файлу ще немає.',
+    };
+  }
+
+  try {
+    let text = fs.readFileSync(config.path, 'utf8');
+    fs.copyFileSync(config.path, `${config.path}.bak`);
+    if (config.unusedServers.length > 0) {
+      const unused = new Set(config.unusedServers);
+      text = text
+        .split(/\r?\n/)
+        .filter((line) => !unused.has(line.trim().replace(/^- /, '')))
+        .join('\n');
+    }
+    if (config.missingIgnores.length > 0 && /^ignored_paths:\s*\[\]\s*$/m.test(text)) {
+      const block = ['ignored_paths:', ...SERENA_IGNORE_PATTERNS.map((item) => `  - "${item}"`)].join(
+        '\n',
+      );
+      text = text.replace(/^ignored_paths:\s*\[\]\s*$/m, block);
+    }
+    fs.writeFileSync(config.path, text.endsWith('\n') ? text : `${text}\n`, 'utf8');
+    return {
+      changed: true,
+      message: `Оновлено ${config.path} (бекап project.yml.bak).`,
+    };
+  } catch (err) {
+    return {
+      changed: false,
+      error: true,
+      message: `Не вдалося оновити .serena/project.yml: ${err.message}`,
     };
   }
 }
@@ -1209,6 +1616,7 @@ function applyAllFixes(audit) {
   console.log(colorize('\nЗапуск автоматичного виправлення...', ANSI.bold, ANSI.cyan));
   printFixResult(fixCodexConfig(audit));
   printFixResult(fixAgentsMd(audit));
+  printFixResult(fixSerenaProjectYml(audit));
   printFixResult(fixSerenaIndex(audit));
 }
 
@@ -1236,15 +1644,19 @@ async function runInteractiveFix(audit) {
     if (choice === '2') {
       const steps = [
         {
-          prompt: '1/3 Оновити ~/.codex/config.toml (context7 + serena з бекапом)? [y/N]: ',
+          prompt: '1/4 Оновити ~/.codex/config.toml (context7, serena, medusa з бекапом)? [y/N]: ',
           run: () => fixCodexConfig(audit),
         },
         {
-          prompt: '2/3 Створити/оновити AGENTS.md (Medusa v2 + заборона важких файлів)? [y/N]: ',
+          prompt: '2/4 Замінити AGENTS.md на короткий варіант (Medusa v2, без примусового Context7)? [y/N]: ',
           run: () => fixAgentsMd(audit),
         },
         {
-          prompt: '3/3 Запустити індексацію Serena (uvx ... serena project index)? [y/N]: ',
+          prompt: '3/4 Звузити .serena/project.yml (ігнор і language servers)? [y/N]: ',
+          run: () => fixSerenaProjectYml(audit),
+        },
+        {
+          prompt: '4/4 Запустити індексацію Serena (uvx ... serena project index)? [y/N]: ',
           run: () => fixSerenaIndex(audit),
         },
       ];
@@ -1286,13 +1698,15 @@ async function main() {
     }
     const r1 = fixCodexConfig(audit);
     const r2 = fixAgentsMd(audit);
-    const r3 = fixSerenaIndex(audit);
+    const r3 = fixSerenaProjectYml(audit);
+    const r4 = fixSerenaIndex(audit);
 
     if (!opts.json) {
       console.log(colorize('Результати автовиправлення (--fix):', ANSI.bold, ANSI.cyan));
       printFixResult(r1);
       printFixResult(r2);
       printFixResult(r3);
+      printFixResult(r4);
     }
 
     audit = runAudit(projectRoot);
